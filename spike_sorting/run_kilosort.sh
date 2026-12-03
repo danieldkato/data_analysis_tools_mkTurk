@@ -9,7 +9,7 @@
 #SBATCH --mem=60gb
 #SBATCH --partition=issa
 #SBATCH --nodelist=ax09
-#SBATCH --output=/home/dk2643/kilosort_%A.out
+#SBATCH --output=/home/yy3658/HexPred/jobs/logs/kilosort_%A_%a.log
 
 ### Single-session Kilosort4, pinned to ax09. Normally submitted by run_dartsort.sh
 ### (--dependency=afterok, --export=MONKEY,DATE) so it reuses dartsort's kept staged
