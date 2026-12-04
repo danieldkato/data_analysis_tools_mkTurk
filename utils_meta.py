@@ -29,7 +29,28 @@ def get_recording_path(base_data_path, monkey, date,depth = 4):
                 if int(depth_start) == int(depth_end):
                     filepath.append(s)
 
+    # A gate stopped within seconds and restarted (West_20231016: a 1 s g0 before the real g1)
+    # is not a second recording. Resolve to the one real gate only when every other
+    # recording is such a stub, so dates with several real recordings are unaffected.
+    if len(filepath) > 1:
+        real = [s for s in filepath if (_recording_secs(s) or np.inf) >= MIN_RECORDING_SECS]
+        if len(real) == 1:
+            print(f'using {Path(real[0]).name}: the other recordings are under {MIN_RECORDING_SECS} s')
+            filepath = real
+
     return filepath
+
+
+MIN_RECORDING_SECS = 60
+
+
+def _recording_secs(rec_dir):
+    """Duration in seconds from the recording's .ap.meta, or None if it has no readable meta."""
+    for meta in os_sorted(Path(rec_dir).glob('*.ap.meta')):
+        for line in meta.read_text().splitlines():
+            if line.startswith('fileTimeSecs='):
+                return float(line.split('=', 1)[1])
+    return None
 
 def get_scenefiles_sess(base_data_path, monkey, date):
     # returns scenefiles used in the sesssion

@@ -219,6 +219,8 @@ echo "GPUs visible: ${CUDA_VISIBLE_DEVICES:-unset}"
 THIS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_PARENT="${NEURALWF_PKG_PARENT:-$(dirname "$(dirname "$THIS_DIR")")}"
 cd "$PKG_PARENT"
+# The container does not inherit the cwd, so without this the stale site-packages copy wins.
+export PYTHONPATH="$PKG_PARENT${PYTHONPATH:+:$PYTHONPATH}"
 echo "--- Running Kilosort4 (auto staging) for $monkey $date ---"
 $PYTHON -u -m data_analysis_tools_mkTurk.spike_sorting.run_kilosort --monkey "$monkey" --date "$date"
 RC=$?
