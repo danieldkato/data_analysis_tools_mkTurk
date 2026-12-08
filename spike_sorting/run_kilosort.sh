@@ -8,76 +8,56 @@
 #SBATCH --time=15:00:00
 #SBATCH --mem=60gb
 #SBATCH --partition=issa
-#SBATCH --nodelist=ax09
+#SBATCH --nodelist=ax10
 #SBATCH --output=/home/yy3658/HexPred/jobs/logs/kilosort_%A_%a.log
 
-### Single-session Kilosort4, pinned to ax09. Normally submitted by run_dartsort.sh
-### (--dependency=afterok, --export=MONKEY,DATE) so it reuses dartsort's kept staged
-### copy instead of re-staging. run_kilosort skips already-complete sessions and picks
-### the staging destination itself (choose_stage_mode: /local float16, else engram
-### float32; see staging.py). The node's real /local is bound in so the shared lock works.
-###
-### Standalone fallback (MONKEY/DATE unset): array + SESSION_LIST, one session per task:
+### Kilosort4 -> per-stimulus PSTHs -> single-unit h5 -> SU/MUA overlap cache, per session.
+###   sbatch run_kilosort.sh West 20231016
+###   sbatch run_kilosort.sh West_20231016_R_H00_P30
+###   sbatch --array=0-1 run_kilosort.sh West_20231016_R_H00_P30 West_20240116_R_H01_P27
 ###   sbatch --array=0-$((N-1))%8 --export=ALL,SESSION_LIST=my_list.txt run_kilosort.sh
-### (--nodelist=ax09 pins all tasks to ax09; remove it for a wide array.)
+### run_dartsort.sh chains it with --export=MONKEY,DATE. Completed steps are skipped.
 
 set -u
 mkdir -p /home/yy3658/NeuralWaveform/jobs/logs/
 
-# Single-session mode: MONKEY/DATE come from the dartsort sbatch via --export.
-# If unset, fall back to SESSION_LIST / array mode (one session per array task).
-if [[ -n "${MONKEY:-}" && -n "${DATE:-}" ]]; then
-  monkey="$MONKEY"
-  date="$DATE"
-  # Single-session mode has no array index; IDX/SESS are referenced later (NAS_ROOT,
-  # log tags) and set -u would abort on them. Give them single-session defaults.
-  IDX=0
-  SESS="${monkey}_${date}"
-  echo "=== [single session] $(hostname)  $(date '+%F %T') ==="
-  echo "monkey=$monkey date=$date"
+# Session source, in priority order: "monkey date" args, session-name args (one per array
+# task), MONKEY/DATE env, SESSION_LIST file (one per array task).
+IDX=${SLURM_ARRAY_TASK_ID:-0}
+if (( $# == 2 )) && [[ "$2" =~ ^[0-9]{8}$ ]]; then
+  SESSIONS=("$1_$2"); IDX=0
+elif (( $# >= 1 )); then
+  SESSIONS=("$@")
+elif [[ -n "${MONKEY:-}" && -n "${DATE:-}" ]]; then
+  SESSIONS=("${MONKEY}_${DATE}"); IDX=0
 else
   SESSION_LIST="${SESSION_LIST:-all_sessions_runnable.txt}"
-  if [[ ! -f "$SESSION_LIST" ]]; then
-    echo "ERROR: MONKEY/DATE not set and session list not found: $SESSION_LIST"; exit 1
-  fi
+  [[ -f "$SESSION_LIST" ]] || { echo "ERROR: no session given and $SESSION_LIST not found"; exit 1; }
   mapfile -t SESSIONS < <(grep -v '^[[:space:]]*$' "$SESSION_LIST")
-  TOTAL=${#SESSIONS[@]}
-  IDX=${SLURM_ARRAY_TASK_ID:-0}
-  if (( IDX >= TOTAL )); then
-    echo "task $IDX >= session count $TOTAL; nothing to do"; exit 0
-  fi
-  SESS="${SESSIONS[$IDX]}"
-  monkey="${SESS%%_*}"
-  rest="${SESS#*_}"
-  date="${rest%%_*}"
-  if [[ ! "$date" =~ ^[0-9]{8}$ ]]; then
-    echo "ERROR: cannot parse monkey/date from '$SESS'"; exit 1
-  fi
-  echo "=== [task $IDX/$((TOTAL-1))] $(hostname)  $(date '+%F %T') ==="
-  echo "session: $SESS  ->  monkey=$monkey date=$date"
 fi
+if (( IDX >= ${#SESSIONS[@]} )); then
+  echo "task $IDX >= session count ${#SESSIONS[@]}; nothing to do"; exit 0
+fi
+SESS="${SESSIONS[$IDX]}"
+monkey="${SESS%%_*}"
+rest="${SESS#*_}"
+date="${rest%%_*}"
+[[ "$date" =~ ^[0-9]{8}$ ]] || { echo "ERROR: cannot parse monkey/date from '$SESS'"; exit 1; }
+echo "=== [task $IDX] $SESS on $(hostname)  $(date '+%F %T') ==="
+echo "monkey=$monkey date=$date"
 
-# Manifest of staged dirs this task creates: written by run_kilosort, swept by the
-# cleanup trap on SIGKILL/timeout (the only case the Python finally misses). Path
-# shared via NEURALWF_STAGING_MANIFEST so Python and this wrapper agree.
+# Staged dirs run_kilosort creates, so the trap below can remove them on SIGTERM/timeout.
 STAGING_MANIFEST="/home/yy3658/NeuralWaveform/jobs/logs/staging_${SLURM_JOB_ID:-0}.manifest"
 export NEURALWF_STAGING_MANIFEST="$STAGING_MANIFEST"
-rm -f "$STAGING_MANIFEST" 2>/dev/null || true   # start clean (e.g. on requeue)
+rm -f "$STAGING_MANIFEST" 2>/dev/null || true
 
-# --- Mount the NAS on this compute node before launching the container ---
-# Key-based auth (issalab pubkey in authorized_keys on each server).
-# NOTE: do NOT add StrictHostKeyChecking=accept-new — it triggers a connection reset
-# on these servers; rely on the cached host key in ~/.ssh/known_hosts.
-#
-# Two Synology NAS servers, each exporting several shares. Mount layout:
-#   $NAS_ROOT/<monkey>/<monkey><tag>_<x>   (<tag>: .83->2, .218->3; <x>: digit in
-# the share name, none->1). A session may be duplicated across mounts; run_kilosort
-# picks the first copy with the .ap.bin. We mount only THIS task's monkey, since the
-# session can only live under its own monkey.
+# --- Mount the NAS shares for this monkey ---
+# Do NOT add StrictHostKeyChecking=accept-new: these servers reset the connection.
+# Layout: $NAS_ROOT/<monkey>/<monkey><tag>_<x>, tag 2 for .83 and 3 for .218, x the share's
+# digit (1 if none). run_kilosort uses the first copy that has the .ap.bin.
 SSHFS_OPTS="IdentityFile=$HOME/.ssh/id_ed25519,IdentitiesOnly=yes,reconnect,ServerAliveInterval=15,ServerAliveCountMax=6,TCPKeepAlive=yes,ConnectTimeout=10,Ciphers=aes128-gcm@openssh.com,Compression=no,big_writes,max_read=131072,cache=yes,kernel_cache,cache_timeout=115200"
 
-# "share host tag" per line; mounted only if the share's monkey == $monkey.
-NAS_SHARES=(
+NAS_SHARES=(  # share host tag
   "Bourgeois  129.236.163.83   2"
   "West       129.236.163.83   2"
   "West2      129.236.163.83   2"
@@ -88,9 +68,6 @@ NAS_SHARES=(
   "West2      129.236.162.218  3"
 )
 
-# Mount one share. The mountpoint is per-task (see NAS_ROOT below), so no sibling
-# ever shares it — nothing stale to clear, just mount fresh and verify. Returns
-# non-zero on failure.
 mount_share() {
   local host="$1" share="$2" mnt="$3"
   mkdir -p "$mnt"
@@ -102,17 +79,14 @@ mount_share() {
   fi
 }
 
-# Per-task mount root. Concurrent array tasks often land on the SAME node (node
-# packing + %N throttle); the old shared mountpoint meant one task's pre-mount
-# `fusermount -u` killed a share a sibling was mid-read on -> invalid mmap -> Bus
-# error / FileNotFoundError mid-sort. A per-task root removes that collision.
+# Per-task root: tasks packed on one node must not unmount each other's shares mid-read.
 NAS_ROOT="$HOME/mounted_nas/task_${SLURM_JOB_ID:-0}_${IDX}"
 
 NAS_MNTS=()
 for entry in "${NAS_SHARES[@]}"; do
   read -r share host tag <<<"$entry"
   smonkey="${share%[0-9]}"
-  [[ "$smonkey" == "$monkey" ]] || continue   # only this task's monkey
+  [[ "$smonkey" == "$monkey" ]] || continue
   x="${share##*[!0-9]}"; [[ -z "$x" ]] && x=1
   mnt="$NAS_ROOT/${smonkey}/${smonkey}${tag}_${x}"
   if mount_share "$host" "$share" "$mnt"; then
@@ -121,31 +95,14 @@ for entry in "${NAS_SHARES[@]}"; do
     echo "WARNING: skipping $mnt (mount failed); other copies may still serve this session"
   fi
 done
+(( ${#NAS_MNTS[@]} > 0 )) || { echo "ERROR: no NAS share mounted for monkey '$monkey'"; exit 1; }
 
-if (( ${#NAS_MNTS[@]} == 0 )); then
-  echo "ERROR: no NAS share mounted for monkey '$monkey' — aborting task"
-  exit 1
-fi
-
-# --- Shared node-local scratch (/local) for staging ---
-# A node stages at most ONE recording on /local at a time, under the fixed dir
-# /local/neuralwf_staging (shared with run_dartsort). Binding the node's REAL /local
-# lets run_kilosort atomically claim it (mkdir): the winner stages there (float16),
-# everyone else stages float32 to engram. A dir orphaned by SIGKILL is reclaimed by
-# run_kilosort once stale (NEURALWF_LOCAL_STALE_S, default 12 h) — no bash pre-sweep,
-# and we must NOT delete it here since it may belong to a LIVE sibling.
-echo "--- host /local check ($(hostname)) ---"
-if [[ ! -d /local ]]; then
-  echo "ERROR: host /local missing — aborting"; exit 1
-fi
-echo "--- /local free space ---"
+# One recording per node stages to /local/neuralwf_staging (shared with run_dartsort);
+# run_kilosort claims it atomically and reclaims it once stale, so never delete it here.
+[[ -d /local ]] || { echo "ERROR: host /local missing"; exit 1; }
 df -h /local || true
 
-# Always unmount the NAS and drop this task's staging copies when it ends — normal
-# exit, failure, AND SLURM kills (scancel / walltime / OOM send SIGTERM, which a bare
-# EXIT trap misses). SIGKILL can't be trapped, but run_kilosort's stale-reclaim
-# recovers an abandoned /local slot, and an orphaned per-task mount under
-# $HOME/mounted_nas/task_* is unique; sweep those periodically if KILLs are frequent.
+# Unmount and drop this task's staged copies on any exit, including SLURM's SIGTERM.
 cleanup() {
   for m in "${NAS_MNTS[@]}"; do
     if mountpoint -q "$m" 2>/dev/null || stat "$m" >/dev/null 2>&1; then
@@ -153,16 +110,10 @@ cleanup() {
       fusermount -u "$m" 2>/dev/null || fusermount -uz "$m" 2>/dev/null || true
     fi
   done
-  # Remove this task's now-empty mount root so $HOME/mounted_nas doesn't fill up.
   [[ -n "${NAS_ROOT:-}" ]] && rm -rf "$NAS_ROOT" 2>/dev/null || true
-  # Release this task's staging copies on SIGKILL/timeout (run_kilosort already does
-  # this and clears the manifest on clean exit). We trust the manifest's exact dirs:
-  # the /local slot and/or the engram float32 dir; the case filter below allows only
-  # those two known names, never arbitrary paths. The engram dir is job-id-stamped so
-  # removing it only hits OUR copy. The /local slot name is shared, so we delete it
-  # only when STALE (same check as run_kilosort's reclaim) to never drop a live
-  # sibling's stage.
-  local stale_min="${NEURALWF_LOCAL_STALE_MIN:-720}"   # 12 h, matches Python
+  # Only the two known staging names are removed. The /local slot is shared, so only when
+  # stale (same 12 h rule as run_kilosort) to never drop a live sibling's stage.
+  local stale_min="${NEURALWF_LOCAL_STALE_MIN:-720}"
   if [[ -f "$STAGING_MANIFEST" ]]; then
     while IFS= read -r staged; do
       case "$staged" in
@@ -183,19 +134,10 @@ cleanup() {
 trap cleanup EXIT
 trap 'trap - EXIT; cleanup; exit 143' TERM INT
 
-for m in "${NAS_MNTS[@]}"; do
-  echo "--- NAS mount check ($m) ---"
-  mountpoint "$m" || echo "WARNING: $m is not a mountpoint"
-done
-
+# Bind the per-task NAS root and the node's real /local (not a per-task subdir, or every
+# task would claim the /local slot).
 SIF=~/vscode.sif
 PYTHON_BIN=/home/yy3658/shared_env/data_processing/bin/python
-# Bind the per-task mount root ($NAS_ROOT) so every mounted share is visible in the
-# container (run_kilosort searches it via NEURALWF_NAS_ROOT) — do NOT reassign
-# NAS_ROOT to the shared tree, or sibling tasks collide. Bind the node's REAL /local
-# so run_kilosort can stage there AND see siblings' stage dirs for the contention
-# check — do NOT bind a per-task /local subdir, or every task claims it and the
-# engram/NAS float32 overflow never triggers.
 PYTHON="apptainer exec \
   -B /run:/run \
   --mount type=bind,src=/mnt/smb/locker/issa-locker,dst=/mnt/smb/locker/issa-locker \
@@ -203,53 +145,34 @@ PYTHON="apptainer exec \
   --mount type=bind,src=$NAS_ROOT,dst=$NAS_ROOT \
   --mount type=bind,src=/local,dst=/local \
   --nv $SIF $PYTHON_BIN"
-echo "Using Apptainer: $SIF"
-
 export NEURALWF_NAS_ROOT="$NAS_ROOT"
 export PYTHONUNBUFFERED=1
 
-$PYTHON -V
-echo "GPUs visible: ${CUDA_VISIBLE_DEVICES:-unset}"
-
-# run_kilosort and analyze_bystim use intra-package relative imports, so they run via
-# -m from the dir CONTAINING data_analysis_tools_mkTurk/. cd there and `python -m`
-# directly: cwd becomes sys.path[0] and the container inherits it via the bind mounts.
-# (No --no-stage: every session is staged + preprocessed; run_kilosort just picks the
-# destination — /local float16 if free, else engram float32; see choose_stage_mode.)
-THIS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PKG_PARENT="${NEURALWF_PKG_PARENT:-$(dirname "$(dirname "$THIS_DIR")")}"
+# Run this checkout, not the stale site-packages copy. sbatch runs a spool copy of this
+# script, so its real path comes from scontrol.
+SCRIPT_PATH="$(scontrol show job "${SLURM_JOB_ID:-}" 2>/dev/null | sed -n 's/^ *Command=\([^ ]*\).*/\1/p' | head -1)"
+[ -f "$SCRIPT_PATH" ] || SCRIPT_PATH="${BASH_SOURCE[0]}"
+PKG_PARENT="${NEURALWF_PKG_PARENT:-$(dirname "$(dirname "$(cd "$(dirname "$SCRIPT_PATH")" && pwd)")")}"
 cd "$PKG_PARENT"
-# The container does not inherit the cwd, so without this the stale site-packages copy wins.
 export PYTHONPATH="$PKG_PARENT${PYTHONPATH:+:$PYTHONPATH}"
-echo "--- Running Kilosort4 (auto staging) for $monkey $date ---"
-$PYTHON -u -m data_analysis_tools_mkTurk.spike_sorting.run_kilosort --monkey "$monkey" --date "$date"
+echo "Package parent: $PKG_PARENT  GPUs: ${CUDA_VISIBLE_DEVICES:-unset}"
+
+# run_step <label> <module> [extra args]: runs one stage and logs its exit code.
+run_step() {
+  echo "--- $1: $SESS ---"
+  $PYTHON -m "data_analysis_tools_mkTurk.$2" --monkey "$monkey" --date "$date" "${@:3}"
+  local rc=$?
+  echo "--- [task $IDX] $SESS $1 exit code: $rc ($(date '+%F %T')) ---"
+  return $rc
+}
+
+# Each stage runs only if the previous one succeeded. Only the sort sets the job's exit status.
+run_step kilosort spike_sorting.run_kilosort
 RC=$?
-echo "--- [task $IDX] $SESS kilosort exit code: $RC ($(date '+%F %T')) ---"
-
-# Only on a clean sort: build per-stimulus PSTHs for every sorted unit inside this
-# job (rather than a manual notebook step). analyze_bystim derives the unit list from
-# the KSLabel.npy the sort just wrote, writes one clu{nnn}_psth_stim per unit, and
-# skips when already complete (cheap requeues). A by_stim failure is logged but does
-# NOT change the job's exit status — the sort itself succeeded. (Still cd'd to
-# $PKG_PARENT from above.)
-if (( RC == 0 )); then
-  echo "--- Running analyze_bystim (kilosort) for $monkey $date ---"
-  $PYTHON -u -m data_analysis_tools_mkTurk.analyze_bystim --monkey "$monkey" --date "$date" --source kilosort
-  BYSTIM_RC=$?
-  echo "--- [task $IDX] $SESS by_stim exit code: $BYSTIM_RC ($(date '+%F %T')) ---"
-fi
-
-# Only on a clean by_stim: combine the per-unit PSTHs (plus quality / template
-# metrics already written by run_kilosort) into the single-unit session HDF5 via
-# process_ks_data. It is idempotent — by_stim and metrics skip when already
-# complete, so this effectively just runs the IO/H5 step here. A failure is logged
-# but does NOT change the job's exit status. (Still cd'd to $PKG_PARENT.)
-if (( RC == 0 && BYSTIM_RC == 0 )); then
-  echo "--- Building single-unit HDF5 (process_ks_data) for $monkey $date ---"
-  $PYTHON -u -m data_analysis_tools_mkTurk.spike_sorting.process_ks_data --monkey "$monkey" --date "$date"
-  H5_RC=$?
-  echo "--- [task $IDX] $SESS process_ks_data exit code: $H5_RC ($(date '+%F %T')) ---"
-fi
+(( RC == 0 )) \
+  && run_step by_stim analyze_bystim --source kilosort \
+  && run_step process_ks_data spike_sorting.process_ks_data \
+  && run_step su_mua_overlap spike_sorting.su_mua_overlap --skip-existing
 
 echo "--- [task $IDX] $SESS done ($(date '+%F %T')) ---"
 exit $RC
